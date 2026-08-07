@@ -1175,11 +1175,13 @@ def measure_fixed_grid(contours, grid):
     for i in range(L):
         r_ref = Rref[i] if Rref is not None else O[i]
         f_ref = Fref[i] if Fref is not None else O[i]
-        # roof: cap the crossing distance so a thin/missing wall on this gridline
-        # can't make the roof point jump to the palate (which then also makes the
-        # anchor-clip cut the drawn roof line before the velum).
-        roof_pts[i] = _contour_hit(O[i], N[i], rc, r_ref, max_dist=28.0) if rc else r_ref
+        roof_pts[i] = _contour_hit(O[i], N[i], rc, r_ref) if rc else r_ref
         floor_pts[i] = _contour_hit(O[i], N[i], fc, f_ref) if fc else f_ref
+    # Tongue-back anchor: connect the tongue bottom straight to the NEAREST point on
+    # the roof boundary (which runs down to the pharyngeal wall) — so it always meets
+    # the rear wall, never the palate.
+    if rc and rc[0] is not None and len(rc[0]) >= 1 and np.all(np.isfinite(floor_pts[-1])):
+        roof_pts[-1] = _nearest_on(rc[0], floor_pts[-1])
     vtd = np.linalg.norm(roof_pts - floor_pts, axis=1).astype(np.float32)
     return vtd, roof_pts, floor_pts, a_idx
 
@@ -1305,15 +1307,16 @@ def _floor_airway(reg_up):
     return _smooth_path(line, SIGMA_PATH)
 
 
-def _contour_hit(origin, nrm, contours, ref_pt, max_dist=np.inf):
+def _contour_hit(origin, nrm, contours, ref_pt):
     """Where the fixed gridline crosses the raw mask contours, choosing the crossing
-    nearest the reference point `ref_pt` (which sits on the airway-facing side) — but
-    only if it is within `max_dist` of the reference. If the nearest crossing is
-    implausibly far (e.g. the pharyngeal-wall mask is thin/missing on this gridline
-    and the line instead catches the palate), fall back to the reference position so
-    the tongue bottom never connects to the palate. Default `max_dist=inf` = no cap."""
+    nearest the reference point `ref_pt` (which sits on the airway-facing side).
+    Robust to a moving/curving/shortening boundary: no landmark, just the mask edge
+    along this fixed line, disambiguated by proximity to the reference. ALWAYS on
+    tissue — if the line misses every component, falls back to the nearest contour
+    point, never to a spot floating in the airway."""
     ref = np.asarray(ref_pt, np.float32)
     best, best_d = None, np.inf
+    near_pt, near_d = None, np.inf
     for C in contours:
         ts, pts = _line_crossings(origin, nrm, C)
         if pts is not None:
@@ -1321,9 +1324,11 @@ def _contour_hit(origin, nrm, contours, ref_pt, max_dist=np.inf):
             j = int(d.argmin())
             if d[j] < best_d:
                 best_d, best = d[j], pts[j]
-    if best is not None and best_d <= max_dist:
-        return best
-    return ref  # no crossing, or the nearest one is implausibly far -> reference
+        dd = ((C - ref[None, :]) ** 2).sum(1)
+        jj = int(dd.argmin())
+        if dd[jj] < near_d:
+            near_d, near_pt = dd[jj], C[jj]
+    return best if best is not None else near_pt
 
 
 def _utterance_anchors(regions, T, jaw_ref):
@@ -1561,8 +1566,8 @@ def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=(
             )
             cv2.circle(canvas, p1, 3, _VTD_BGR, -1)
             cv2.circle(canvas, p2, 3, _VTD_BGR, -1)
-    _poly(_clip_line_to_anchors(roof, r), _ROOF_BGR)
-    _poly(_clip_line_to_anchors(floor, f), _FLOOR_BGR)
+    _poly(roof, _ROOF_BGR)
+    _poly(floor, _FLOOR_BGR)
     return canvas
 
 
@@ -1614,11 +1619,9 @@ def save_static_diagnostic(
                 [u[0], l[0]], [u[1], l[1]], s=8, color="yellow", zorder=5, linewidths=0
             )
     if roof is not None:
-        roof_draw = _clip_line_to_anchors(roof, r)
-        ax.plot(roof_draw[:, 0], roof_draw[:, 1], color="lime", lw=1.8, zorder=4)
+        ax.plot(roof[:, 0], roof[:, 1], color="lime", lw=1.8, zorder=4)
     if floor is not None:
-        floor_draw = _clip_line_to_anchors(floor, f)
-        ax.plot(floor_draw[:, 0], floor_draw[:, 1], color="red", lw=1.8, zorder=4)
+        ax.plot(floor[:, 0], floor[:, 1], color="red", lw=1.8, zorder=4)
     ax.set_aspect("equal")
     ax.axis("off")
     fig.savefig(str(out_path), bbox_inches="tight", pad_inches=0)
