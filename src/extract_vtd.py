@@ -1474,16 +1474,23 @@ def _mri_frame(cap, t, mask_hw):
     return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
-def _trim_roof_to_last(roof, r):
-    """Trim the drawn roof/rear-wall polyline at the last VTD connection point
-    (r[-1]) so it does not extend below where the last tongue point connects."""
-    if roof is None or r is None or len(r) == 0 or len(roof) < 2:
-        return roof
-    last = np.asarray(r[-1], np.float32)
-    if not np.all(np.isfinite(last)):
-        return roof
-    idx = int(((np.asarray(roof, np.float32) - last[None, :]) ** 2).sum(1).argmin())
-    return roof[: idx + 1] if idx >= 1 else roof
+def _clip_line_to_anchors(line, pts):
+    """Clip a drawn boundary polyline to the span between the FIRST and LAST VTD
+    connection points in `pts` (the first anchor = lips, last anchor = tongue back),
+    so the contour is not plotted beyond the anchors actually used."""
+    if line is None or pts is None or len(pts) < 1 or len(line) < 2:
+        return line
+    line = np.asarray(line, np.float32)
+    lo, hi = 0, len(line) - 1
+    p_first = np.asarray(pts[0], np.float32)
+    p_last = np.asarray(pts[-1], np.float32)
+    if np.all(np.isfinite(p_first)):
+        lo = int(((line - p_first[None, :]) ** 2).sum(1).argmin())
+    if np.all(np.isfinite(p_last)):
+        hi = int(((line - p_last[None, :]) ** 2).sum(1).argmin())
+    if lo > hi:
+        lo, hi = hi, lo
+    return line[lo : hi + 1] if (hi - lo) >= 1 else line
 
 
 def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=()):
@@ -1524,8 +1531,8 @@ def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=(
             )
             cv2.circle(canvas, p1, 3, _VTD_BGR, -1)
             cv2.circle(canvas, p2, 3, _VTD_BGR, -1)
-    _poly(_trim_roof_to_last(roof, r), _ROOF_BGR)
-    _poly(floor, _FLOOR_BGR)
+    _poly(_clip_line_to_anchors(roof, r), _ROOF_BGR)
+    _poly(_clip_line_to_anchors(floor, f), _FLOOR_BGR)
     return canvas
 
 
@@ -1577,10 +1584,11 @@ def save_static_diagnostic(
                 [u[0], l[0]], [u[1], l[1]], s=8, color="yellow", zorder=5, linewidths=0
             )
     if roof is not None:
-        roof_draw = _trim_roof_to_last(roof, r)
+        roof_draw = _clip_line_to_anchors(roof, r)
         ax.plot(roof_draw[:, 0], roof_draw[:, 1], color="lime", lw=1.8, zorder=4)
     if floor is not None:
-        ax.plot(floor[:, 0], floor[:, 1], color="red", lw=1.8, zorder=4)
+        floor_draw = _clip_line_to_anchors(floor, f)
+        ax.plot(floor_draw[:, 0], floor_draw[:, 1], color="red", lw=1.8, zorder=4)
     ax.set_aspect("equal")
     ax.axis("off")
     fig.savefig(str(out_path), bbox_inches="tight", pad_inches=0)
