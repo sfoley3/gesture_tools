@@ -103,7 +103,10 @@ _DEFAULT_CFG = {
     "floor_front": "skyline",  # {skyline, contour} tongue/lip surface tracing for the floor
     "velum_anchor": "median",  # {median, smooth} velum split: per-video median fraction (firm) vs per-frame smoothed
     "wall_bottom": "median",  # {median, smooth} pharyngeal-wall bottom (tongue-back terminus ref): firm vs smoothed
-    "jump_thresh": {"frac": 0.15, "px": 10.0},  # anchor jump limits: velum fraction / position (px). carry-forward on jump or dropout
+    "jump_thresh": {
+        "frac": 0.15,
+        "px": 10.0,
+    },  # anchor jump limits: velum fraction / position (px). carry-forward on jump or dropout
     "fixed_window": 0.15,  # grid_method=fixed: arc-fraction window for the per-frame local floor-crossing search
     "session": None,  # session subdir for longitudinal data ({spk}/{session}/...); None = flat
 }
@@ -942,7 +945,11 @@ def _local_crossing(origin, nrm, poly, cum, s_ref, window):
     on the polyline when the line misses locally."""
     ts, pts = _line_crossings(origin, nrm, poly)
     if pts is None:
-        return _point_at_fraction(poly, s_ref) if s_ref is not None else _nearest_on(poly, origin)
+        return (
+            _point_at_fraction(poly, s_ref)
+            if s_ref is not None
+            else _nearest_on(poly, origin)
+        )
     if s_ref is None:
         return pts[0]
     fr = np.array([_frac_of(poly, cum, p) for p in pts])
@@ -1087,12 +1094,16 @@ def build_fixed_grid(walls, f_vel, tb, n, even_total=False, recenter_iters=1, m=
     roofs = [
         _resample(w[3]["roof"][0], m)
         for w in walls
-        if w[3].get("roof") and w[3]["roof"][0] is not None and len(w[3]["roof"][0]) >= 2
+        if w[3].get("roof")
+        and w[3]["roof"][0] is not None
+        and len(w[3]["roof"][0]) >= 2
     ]
     floors = [
         _resample(w[3]["floor"][0], m)
         for w in walls
-        if w[3].get("floor") and w[3]["floor"][0] is not None and len(w[3]["floor"][0]) >= 2
+        if w[3].get("floor")
+        and w[3]["floor"][0] is not None
+        and len(w[3]["floor"][0]) >= 2
     ]
     roofs = [r for r in roofs if r is not None]
     floors = [f for f in floors if f is not None]
@@ -1183,12 +1194,16 @@ def _region_contours(reg_up, subs):
             union = mb if union is None else (union | mb)
     if union is None or not union.any():
         return None
-    cs, _ = cv2.findContours(union.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    cs, _ = cv2.findContours(
+        union.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE
+    )
     out = []
     for c in cs:
         pts = c.squeeze()
         if pts.ndim == 2 and len(pts) >= 3:
-            out.append((np.vstack([pts, pts[0]]).astype(np.float32)) / UPSCALE)  # closed
+            out.append(
+                (np.vstack([pts, pts[0]]).astype(np.float32)) / UPSCALE
+            )  # closed
     return out or None
 
 
@@ -1202,7 +1217,9 @@ def _roof_airway(reg_up):
     palate = reg_up.get(ROOF_FRONT_SUB)
     if palate is None or not np.asarray(palate).any():
         return None
-    pal = _bottom_edge(np.asarray(palate).astype(np.uint8))  # airway-facing, ascending x
+    pal = _bottom_edge(
+        np.asarray(palate).astype(np.uint8)
+    )  # airway-facing, ascending x
     if pal is None or len(pal) < 2:
         return None
     parts = [pal]
@@ -1212,11 +1229,15 @@ def _roof_airway(reg_up):
         vel = _bottom_edge(np.asarray(velum).astype(np.uint8))
         if len(vel) >= 2:
             i, j = _closest_pair(pal, vel)  # splice palate <-> velum where they meet
-            bot = int(vel[:, 1].argmax())  # ACTUAL bottom-most (max-y) velum flesh point
+            bot = int(
+                vel[:, 1].argmax()
+            )  # ACTUAL bottom-most (max-y) velum flesh point
             velseg = vel[j : bot + 1] if bot >= j else vel[bot : j + 1][::-1]
             if len(velseg) >= 1:
                 parts = [pal[: i + 1], velseg]
-                tail = vel[bot]  # bridge starts from the true bottom point (not the curl)
+                tail = vel[
+                    bot
+                ]  # bridge starts from the true bottom point (not the curl)
     wall = reg_up.get(PHARYNX_SUB)
     if wall is not None and np.asarray(wall).any():
         wl = _left_edge(np.asarray(wall).astype(np.uint8))  # airway edge, ascending y
@@ -1255,7 +1276,12 @@ def _floor_airway(reg_up):
     front = front[front[:, 0] <= root_x + 0.5]  # up to the tongue root
     # Start at the lip aperture (drop the external lip front outside the tract).
     upper_lip = reg_up.get(ROOF_FRONT_SUB)
-    if upper_lip is not None and np.asarray(upper_lip).any() and lower is not None and np.asarray(lower).any():
+    if (
+        upper_lip is not None
+        and np.asarray(upper_lip).any()
+        and lower is not None
+        and np.asarray(lower).any()
+    ):
         ub = _bottom_edge(np.asarray(upper_lip).astype(np.uint8))
         lt = _top_edge(np.asarray(lower).astype(np.uint8))
         if len(ub) and len(lt):
@@ -1267,7 +1293,9 @@ def _floor_airway(reg_up):
             elif not np.allclose(front[0], ap):
                 front = np.vstack([ap[None, :], front])
     parts = [front]
-    backside = _tongue_backside(tb.astype(np.uint8), None)  # root -> tongue bottom (curl)
+    backside = _tongue_backside(
+        tb.astype(np.uint8), None
+    )  # root -> tongue bottom (curl)
     if backside is not None and len(backside) >= 1:
         parts.append(backside[1:] if len(backside) > 1 else backside)
     line = np.concatenate(parts, axis=0) / UPSCALE
@@ -1368,7 +1396,9 @@ def _utterance_anchors(regions, T, jaw_ref):
     return walls, f_vel, tb
 
 
-def _grid_with_anchors(roof, floor, vel_c, f_vel_t, tb_t, n, fixed_grid=None, contours=None):
+def _grid_with_anchors(
+    roof, floor, vel_c, f_vel_t, tb_t, n, fixed_grid=None, contours=None
+):
     """Single-frame VTD for the configured grid method using precomputed anchors.
     When `fixed_grid` is provided (grid_method='fixed'), measure both walls against
     the raw mask contours."""
@@ -1640,8 +1670,14 @@ def write_diagnostic_video(
         )
         # Draw the actual boundaries the points are measured against (airway roof/
         # floor) in fixed mode, not the build_roof/build_floor traces.
-        roof_draw = cont["roof"][0] if (fixed_grid is not None and cont.get("roof")) else roof
-        floor_draw = cont["floor"][0] if (fixed_grid is not None and cont.get("floor")) else floor
+        roof_draw = (
+            cont["roof"][0] if (fixed_grid is not None and cont.get("roof")) else roof
+        )
+        floor_draw = (
+            cont["floor"][0]
+            if (fixed_grid is not None and cont.get("floor"))
+            else floor
+        )
         _draw_overlay_bgr(canvas, regions, t, roof_draw, floor_draw, r, f, scale, a_idx)
         writer.write(canvas)
     if cap is not None:
@@ -1807,7 +1843,9 @@ def process_speaker(spk, n_gridlines, n_videos, n_bins):
     ti = T // 2
     walls_d, f_vel_d, tb_d = _utterance_anchors(regions, T, jaw_ref)
     fixed_grid_d = (
-        build_fixed_grid(walls_d, f_vel_d, tb_d, n_gridlines, EVEN_TOTAL, RECENTER_ITERS)
+        build_fixed_grid(
+            walls_d, f_vel_d, tb_d, n_gridlines, EVEN_TOTAL, RECENTER_ITERS
+        )
         if GRID_METHOD == "fixed"
         else None
     )
@@ -1815,8 +1853,12 @@ def process_speaker(spk, n_gridlines, n_videos, n_bins):
     _, r, f, a_idx = _grid_with_anchors(
         roof, floor, vel_c, f_vel_d[ti], tb_d[ti], n_gridlines, fixed_grid_d, cont
     )
-    roof_draw = cont["roof"][0] if (fixed_grid_d is not None and cont.get("roof")) else roof
-    floor_draw = cont["floor"][0] if (fixed_grid_d is not None and cont.get("floor")) else floor
+    roof_draw = (
+        cont["roof"][0] if (fixed_grid_d is not None and cont.get("roof")) else roof
+    )
+    floor_draw = (
+        cont["floor"][0] if (fixed_grid_d is not None and cont.get("floor")) else floor
+    )
     save_static_diagnostic(
         out_dir / "diagnostic" / f"{label}_frame.pdf",
         regions,
