@@ -1544,7 +1544,9 @@ def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=(
             )
             cv2.circle(canvas, p1, 3, _VTD_BGR, -1)
             cv2.circle(canvas, p2, 3, _VTD_BGR, -1)
-    _poly(_trim_roof_to_last(roof, r), _ROOF_BGR)
+    # Keep the roof intact. The contour that must terminate at the final VTD
+    # point is the lower tongue/floor line, not the upper roof line.
+    _poly(roof, _ROOF_BGR)
     _poly(_trim_floor_to_last(floor, f), _FLOOR_BGR)
     return canvas
 
@@ -1597,8 +1599,7 @@ def save_static_diagnostic(
                 [u[0], l[0]], [u[1], l[1]], s=8, color="yellow", zorder=5, linewidths=0
             )
     if roof is not None:
-        roof_draw = _trim_roof_to_last(roof, r)
-        ax.plot(roof_draw[:, 0], roof_draw[:, 1], color="lime", lw=1.8, zorder=4)
+        ax.plot(roof[:, 0], roof[:, 1], color="lime", lw=1.8, zorder=4)
     if floor is not None:
         floor_draw = _trim_floor_to_last(floor, f)
         ax.plot(floor_draw[:, 0], floor_draw[:, 1], color="red", lw=1.8, zorder=4)
