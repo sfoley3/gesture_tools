@@ -1175,7 +1175,10 @@ def measure_fixed_grid(contours, grid):
     for i in range(L):
         r_ref = Rref[i] if Rref is not None else O[i]
         f_ref = Fref[i] if Fref is not None else O[i]
-        roof_pts[i] = _contour_hit(O[i], N[i], rc, r_ref) if rc else r_ref
+        # roof: cap the crossing distance so a thin/missing wall on this gridline
+        # can't make the roof point jump to the palate (which then also makes the
+        # anchor-clip cut the drawn roof line before the velum).
+        roof_pts[i] = _contour_hit(O[i], N[i], rc, r_ref, max_dist=28.0) if rc else r_ref
         floor_pts[i] = _contour_hit(O[i], N[i], fc, f_ref) if fc else f_ref
     vtd = np.linalg.norm(roof_pts - floor_pts, axis=1).astype(np.float32)
     return vtd, roof_pts, floor_pts, a_idx
@@ -1302,16 +1305,15 @@ def _floor_airway(reg_up):
     return _smooth_path(line, SIGMA_PATH)
 
 
-def _contour_hit(origin, nrm, contours, ref_pt):
+def _contour_hit(origin, nrm, contours, ref_pt, max_dist=np.inf):
     """Where the fixed gridline crosses the raw mask contours, choosing the crossing
-    nearest the reference point `ref_pt` (which sits on the airway-facing side).
-    Robust to a moving/curving/shortening boundary: no landmark, just the mask edge
-    along this fixed line, disambiguated by proximity to the reference. ALWAYS on
-    tissue — if the line misses every component, falls back to the nearest contour
-    point, never to a spot floating in the airway."""
+    nearest the reference point `ref_pt` (which sits on the airway-facing side) — but
+    only if it is within `max_dist` of the reference. If the nearest crossing is
+    implausibly far (e.g. the pharyngeal-wall mask is thin/missing on this gridline
+    and the line instead catches the palate), fall back to the reference position so
+    the tongue bottom never connects to the palate. Default `max_dist=inf` = no cap."""
     ref = np.asarray(ref_pt, np.float32)
     best, best_d = None, np.inf
-    near_pt, near_d = None, np.inf
     for C in contours:
         ts, pts = _line_crossings(origin, nrm, C)
         if pts is not None:
@@ -1319,11 +1321,9 @@ def _contour_hit(origin, nrm, contours, ref_pt):
             j = int(d.argmin())
             if d[j] < best_d:
                 best_d, best = d[j], pts[j]
-        dd = ((C - ref[None, :]) ** 2).sum(1)
-        jj = int(dd.argmin())
-        if dd[jj] < near_d:
-            near_d, near_pt = dd[jj], C[jj]
-    return best if best is not None else near_pt
+    if best is not None and best_d <= max_dist:
+        return best
+    return ref  # no crossing, or the nearest one is implausibly far -> reference
 
 
 def _utterance_anchors(regions, T, jaw_ref):
