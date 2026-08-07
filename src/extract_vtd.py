@@ -1159,29 +1159,27 @@ def build_fixed_grid(walls, f_vel, tb, n, even_total=False, recenter_iters=1, m=
 
 
 def measure_fixed_grid(contours, grid):
-    """Measure VTD for one frame against a FIXED grid. BOTH walls are measured the
-    same way: for each fixed gridline, the raw-mask-contour crossing nearest that
-    gridline's reference point (Rref for the roof, Fref for the floor). No traced
-    polyline, no terminus, no arc — so neither a curving tongue back nor a shortening
-    upper-lip contour can make a connector snap. VTD = distance between the two
-    crossings. Returns (vtd (L,), roof_pts, floor_pts, a_idx)."""
+    """Measure VTD for one frame against a FIXED grid — the simple perpendicular
+    straddle. Each gridline (origin O[i], normal N[i]) was placed ONCE, evenly along
+    the reference midline; here we only measure the airway width along it: the roof
+    crossing nearest the origin, and the floor crossing on the OPPOSITE side of the
+    origin (`_straddle_hits`). Because the roof and floor are two separate airway-
+    facing walls, every line spans the airway (e.g. tongue back -> rear wall) and can
+    NEVER cut across the tongue surface or connect the tongue back to the palate.
+    Falls back to the nearest wall point when a line misses. VTD = distance between
+    the two crossings. Returns (vtd (L,), roof_pts, floor_pts, a_idx)."""
     O, N, a_idx = grid["O"], grid["N"], grid["a_idx"]
-    Rref, Fref = grid.get("Rref"), grid.get("Fref")
     L = len(O)
     roof_pts = np.full((L, 2), np.nan, np.float32)
     floor_pts = np.full((L, 2), np.nan, np.float32)
     rc = contours.get("roof") if contours else None
     fc = contours.get("floor") if contours else None
+    R = rc[0] if (rc and rc[0] is not None and len(rc[0]) >= 2) else None
+    F = fc[0] if (fc and fc[0] is not None and len(fc[0]) >= 2) else None
+    if R is None or F is None:
+        return np.full(L, np.nan, np.float32), roof_pts, floor_pts, a_idx
     for i in range(L):
-        r_ref = Rref[i] if Rref is not None else O[i]
-        f_ref = Fref[i] if Fref is not None else O[i]
-        roof_pts[i] = _contour_hit(O[i], N[i], rc, r_ref) if rc else r_ref
-        floor_pts[i] = _contour_hit(O[i], N[i], fc, f_ref) if fc else f_ref
-    # Tongue-back anchor: connect the tongue bottom straight to the NEAREST point on
-    # the roof boundary (which runs down to the pharyngeal wall) — so it always meets
-    # the rear wall, never the palate.
-    if rc and rc[0] is not None and len(rc[0]) >= 1 and np.all(np.isfinite(floor_pts[-1])):
-        roof_pts[-1] = _nearest_on(rc[0], floor_pts[-1])
+        roof_pts[i], floor_pts[i] = _straddle_hits(O[i], N[i], R, F)
     vtd = np.linalg.norm(roof_pts - floor_pts, axis=1).astype(np.float32)
     return vtd, roof_pts, floor_pts, a_idx
 
@@ -1510,9 +1508,11 @@ def _mri_frame(cap, t, mask_hw):
 
 
 def _clip_line_to_anchors(line, pts):
-    """Clip a drawn boundary polyline to the span between the FIRST and LAST VTD
-    connection points in `pts` (the first anchor = lips, last anchor = tongue back),
-    so the contour is not plotted beyond the anchors actually used."""
+    """Trim a drawn boundary to the span between the FIRST and LAST VTD connection
+    points in `pts` (first anchor = lips, last anchor = tongue back / rear wall), so
+    the contour is not drawn beyond the anchors actually measured — nothing past the
+    lip aperture at the front, and no roof/wall/tongue contour past the last
+    connection at the back."""
     if line is None or pts is None or len(pts) < 1 or len(line) < 2:
         return line
     line = np.asarray(line, np.float32)
@@ -1566,8 +1566,8 @@ def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=(
             )
             cv2.circle(canvas, p1, 3, _VTD_BGR, -1)
             cv2.circle(canvas, p2, 3, _VTD_BGR, -1)
-    _poly(roof, _ROOF_BGR)
-    _poly(floor, _FLOOR_BGR)
+    _poly(_clip_line_to_anchors(roof, r), _ROOF_BGR)
+    _poly(_clip_line_to_anchors(floor, f), _FLOOR_BGR)
     return canvas
 
 
@@ -1619,9 +1619,11 @@ def save_static_diagnostic(
                 [u[0], l[0]], [u[1], l[1]], s=8, color="yellow", zorder=5, linewidths=0
             )
     if roof is not None:
-        ax.plot(roof[:, 0], roof[:, 1], color="lime", lw=1.8, zorder=4)
+        roof_draw = _clip_line_to_anchors(roof, r)
+        ax.plot(roof_draw[:, 0], roof_draw[:, 1], color="lime", lw=1.8, zorder=4)
     if floor is not None:
-        ax.plot(floor[:, 0], floor[:, 1], color="red", lw=1.8, zorder=4)
+        floor_draw = _clip_line_to_anchors(floor, f)
+        ax.plot(floor_draw[:, 0], floor_draw[:, 1], color="red", lw=1.8, zorder=4)
     ax.set_aspect("equal")
     ax.axis("off")
     fig.savefig(str(out_path), bbox_inches="tight", pad_inches=0)
