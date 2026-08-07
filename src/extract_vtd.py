@@ -1474,16 +1474,36 @@ def _mri_frame(cap, t, mask_hw):
     return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
-def _trim_roof_to_last(roof, r):
-    """Trim the drawn roof/rear-wall polyline at the last VTD connection point
-    (r[-1]) so it does not extend below where the last tongue point connects."""
-    if roof is None or r is None or len(r) == 0 or len(roof) < 2:
-        return roof
-    last = np.asarray(r[-1], np.float32)
+def _trim_polyline_to_endpoint(line, endpoint):
+    """Trim an open diagnostic polyline at its measured endpoint.
+
+    The diagnostic wall line can be traced farther than the final VTD gridline,
+    especially when a fixed grid is measured against the raw contours. Keep the
+    portion through the contour vertex nearest the final measured point so the
+    drawn boundary terminates where the VTD points terminate.
+    """
+    if line is None or endpoint is None or len(line) < 2:
+        return line
+    last = np.asarray(endpoint, np.float32)
     if not np.all(np.isfinite(last)):
+        return line
+    line = np.asarray(line, np.float32)
+    idx = int(((line - last[None, :]) ** 2).sum(1).argmin())
+    return line[: idx + 1] if idx >= 1 else line
+
+
+def _trim_roof_to_last(roof, r):
+    """Trim the drawn roof/rear-wall line at the last roof VTD point."""
+    if r is None or len(r) == 0:
         return roof
-    idx = int(((np.asarray(roof, np.float32) - last[None, :]) ** 2).sum(1).argmin())
-    return roof[: idx + 1] if idx >= 1 else roof
+    return _trim_polyline_to_endpoint(roof, r[-1])
+
+
+def _trim_floor_to_last(floor, f):
+    """Trim the drawn tongue-back line at the last floor VTD point."""
+    if f is None or len(f) == 0:
+        return floor
+    return _trim_polyline_to_endpoint(floor, f[-1])
 
 
 def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=()):
@@ -1525,7 +1545,7 @@ def _draw_overlay_bgr(canvas, regions, t, roof, floor, r, f, scale, anchor_idx=(
             cv2.circle(canvas, p1, 3, _VTD_BGR, -1)
             cv2.circle(canvas, p2, 3, _VTD_BGR, -1)
     _poly(_trim_roof_to_last(roof, r), _ROOF_BGR)
-    _poly(floor, _FLOOR_BGR)
+    _poly(_trim_floor_to_last(floor, f), _FLOOR_BGR)
     return canvas
 
 
@@ -1580,7 +1600,8 @@ def save_static_diagnostic(
         roof_draw = _trim_roof_to_last(roof, r)
         ax.plot(roof_draw[:, 0], roof_draw[:, 1], color="lime", lw=1.8, zorder=4)
     if floor is not None:
-        ax.plot(floor[:, 0], floor[:, 1], color="red", lw=1.8, zorder=4)
+        floor_draw = _trim_floor_to_last(floor, f)
+        ax.plot(floor_draw[:, 0], floor_draw[:, 1], color="red", lw=1.8, zorder=4)
     ax.set_aspect("equal")
     ax.axis("off")
     fig.savefig(str(out_path), bbox_inches="tight", pad_inches=0)
