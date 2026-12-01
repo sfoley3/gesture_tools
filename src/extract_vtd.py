@@ -80,8 +80,10 @@ from scipy.ndimage import (
     gaussian_filter,
     gaussian_filter1d,
     label,
+    map_coordinates,
     median_filter,
 )
+from scipy.ndimage import shift as nd_shift
 from scipy.spatial import cKDTree
 from tqdm import tqdm
 from gt_config import CONFIG_HELP, load_config
@@ -100,7 +102,11 @@ _DEFAULT_CFG = {
     "sigma_path": 2.0,  # Gaussian smoothing of the derived line (pixels)
     "sigma_backside": 0.5,  # lighter smoothing for the tongue posterior contour
     "even_total": False,  # False -> 2n+3 grid lines (odd, default: n=5 -> 13); True -> 2n+2
-    "grid_method": "arc",  # {arc, midline}. arc = index-to-index (legacy); midline = normal cross-sections
+    "grid_method": "static",  # {static, arc, midline, fixed}. static = one fixed grid per speaker, 1-D measurement per gridline
+    "vtd_median": 3,  # grid_method=static: temporal median window (frames) on each gridline's boundaries
+    "roof_sigma": 5.0,  # grid_method=static: temporal Gaussian sigma (frames) for head position and the palate/wall edge
+    "line_sigma": 0.6,  # grid_method=static: Gaussian sigma (in gridlines) smoothing roof and floor along the tract; 0 = off
+    "term_pct": 90,  # grid_method=static: last gridline sits at the bottom of the tongue back edge present in this % of frames
     "norm_method": "minmax",  # {minmax, zscore} per-speaker per-grid-line normalization
     "anchor_smooth": {
         "median": 5,
@@ -133,7 +139,11 @@ PRE_SIGMA = float(_cfg.get("pre_sigma", 1.5))
 SIGMA_PATH = float(_cfg.get("sigma_path", 2.0))
 SIGMA_BACKSIDE = float(_cfg.get("sigma_backside", 0.5))
 EVEN_TOTAL = bool(_cfg.get("even_total", False))
-GRID_METHOD = str(_cfg.get("grid_method", "arc"))
+GRID_METHOD = str(_cfg.get("grid_method", "static"))
+VTD_MEDIAN = int(_cfg.get("vtd_median", 3))
+TERM_PCT = float(_cfg.get("term_pct", 90))
+ROOF_SIGMA = float(_cfg.get("roof_sigma", 5.0))
+LINE_SIGMA = float(_cfg.get("line_sigma", 0.6))
 NORM_METHOD = str(_cfg.get("norm_method", "minmax"))
 ANCHOR_SMOOTH = dict(_cfg.get("anchor_smooth", {"median": 5, "sigma": 2.5}))
 RECENTER_ITERS = int(_cfg.get("recenter_iters", 1))
@@ -1717,6 +1727,308 @@ def _grid_with_anchors(
     return compute_vtd(roof, floor, vc, n, EVEN_TOTAL)
 
 
+# ── Static per-speaker grid (grid_method="static") ───────────────────────────
+#
+# The grid is built ONCE per speaker from time-averaged masks; per frame it only
+# translates with the (slowly tracked) head. Each gridline is then a 1-D problem:
+# where does the roof tissue end and the floor tissue begin along this line. The
+# rigid roof edge (palate, pharyngeal wall) is low-passed in time per line, so it
+# follows head lift/tilt but not per-frame SAM2 flicker.
+
+_RIGID_SUBS = (ROOF_FRONT_SUB, PHARYNX_SUB)
+_LINE_STEP = 0.2  # px between samples along a gridline
+_LINE_PAD_ROOF = 10.0  # px sampled beyond the reference roof crossing
+_LINE_PAD_FLOOR = 6.0  # px searched beyond the reference floor crossing; VTD saturates there
+_FIELD_SIGMA = 0.7  # px blur of each binary mask, so its 0.5 level is sub-pixel
+_LIP_RADIUS = 8.0  # px around the lip gridline searched for the closest lip-mask pair
+
+
+def _clip_shift(a, ref, max_shift=10):
+    """Sub-pixel translation (dx, dy) that moves map `a` onto `ref`, from the peak
+    of their cross-correlation (searched within +-max_shift px)."""
+    A = np.fft.fft2(a - a.mean())
+    R = np.fft.fft2(ref - ref.mean())
+    cc = np.fft.fftshift(np.fft.ifft2(R * np.conj(A)).real)
+    cy, cx = cc.shape[0] // 2, cc.shape[1] // 2
+    win = cc[cy - max_shift : cy + max_shift + 1, cx - max_shift : cx + max_shift + 1]
+    iy, ix = np.unravel_index(int(win.argmax()), win.shape)
+
+    def _peak(v, i):  # parabolic refinement of the peak position
+        if 0 < i < len(v) - 1:
+            d = v[i - 1] - 2 * v[i] + v[i + 1]
+            if d != 0:
+                return i + 0.5 * (v[i - 1] - v[i + 1]) / d
+        return float(i)
+
+    return _peak(win[iy], ix) - max_shift, _peak(win[:, ix], iy) - max_shift
+
+
+def build_speaker_reference(mask_files, n, even_total=False):
+    """Stage A: one fixed grid for the whole speaker.
+
+    Clips are aligned by a per-clip translation of their rigid masks, then every
+    region is averaged over all frames into an occupancy map (fraction of frames
+    a pixel is tissue). The reference roof/floor are traced on the 0.5 level of
+    those maps, split at the median velum, and ended at a fixed point on the
+    pharyngeal wall, level with the bottom of the tongue's stable back edge.
+    Returns a dict (grid + what `measure_static` needs) or None."""
+    clips = {}
+    for mp in tqdm(mask_files, desc="  reference"):
+        regions, T = _load_regions(mp)
+        if T == 0 or any(regions[s] is None for s in REGION_SUBS):
+            continue
+        clips[mp.stem] = {
+            "sum": {s: regions[s].sum(0, dtype=np.float32) for s in REGION_SUBS},
+            "T": T,
+        }
+    if not clips:
+        return None
+    names = list(clips)
+
+    # Per-clip translation onto the speaker mean of the rigid masks (two passes).
+    rigid = {
+        k: sum(c["sum"][s] for s in _RIGID_SUBS) / c["T"] for k, c in clips.items()
+    }
+    shifts = {k: (0.0, 0.0) for k in names}
+    for _ in range(2):
+        ref = np.mean(
+            [nd_shift(rigid[k], shifts[k][::-1], order=1) for k in names], axis=0
+        )
+        shifts = {k: _clip_shift(rigid[k], ref) for k in names}
+    med = np.median(np.array([shifts[k] for k in names]), axis=0)
+    shifts = {k: (shifts[k][0] - med[0], shifts[k][1] - med[1]) for k in names}
+
+    n_frames = sum(c["T"] for c in clips.values())
+    occ = {
+        s: sum(nd_shift(clips[k]["sum"][s], shifts[k][::-1], order=1) for k in names)
+        / n_frames
+        for s in REGION_SUBS
+    }
+    reg_ref = {s: smooth_mask(occ[s] >= 0.5, upscale=1) for s in REGION_SUBS}
+
+    # Posterior anchor: fixed point on the static pharyngeal wall.
+    wall = smooth_mask(occ[PHARYNX_SUB] >= 0.9, upscale=1)
+    wl = _trim_wall_bottom(_left_edge(wall)) if wall is not None else np.empty((0, 2))
+    if len(wl) < 2:
+        return None
+    # Its height: the bottom of the tongue's back edge (root downward, bottom curl
+    # trimmed) in the tongue pixels present in TERM_PCT% of frames.
+    core = smooth_mask(occ[TONGUE_SUB] >= TERM_PCT / 100.0, upscale=1)
+    if core is None:
+        return None
+    ty, tx = np.where(core)
+    rows = np.unique(ty)
+    back = np.array([[tx[ty == y].max(), y] for y in rows], np.float32)
+    back = _trim_wall_bottom(back[int(back[:, 0].argmax()) :])
+    y_term = min(back[-1, 1], wl[-1, 1])
+    anchor = wl[int(np.abs(wl[:, 1] - y_term).argmin())]
+
+    # Reference tract, clipped to the lip aperture and the posterior anchor.
+    R = _roof_airway(reg_ref)
+    F = _floor_airway(reg_ref, w_low=anchor)
+    if R is None or F is None:
+        return None
+    R = R[: int(((R - anchor[None, :]) ** 2).sum(1).argmin()) + 1]
+    front = R[: max(len(R) // 3, 2)]
+    R = R[int(((front - F[0][None, :]) ** 2).sum(1).argmin()) :]
+    if len(R) < 3 or len(F) < 3:
+        return None
+
+    # Fixed gridlines: split at the median velum, evenly along each cavity midline.
+    vcent = _velum_centroid(reg_ref)
+    i_ru = _split_index(R, vcent) if vcent is not None else len(R) // 2
+    i_rf = _split_index(F, R[i_ru])
+    k_o = n + 2
+    k_p = (n + 1) if even_total else (n + 2)
+    go = _cavity_gridlines(R[: i_ru + 1], F[: i_rf + 1], k_o, RECENTER_ITERS)
+    gp = _cavity_gridlines(R[i_ru:], F[i_rf:], k_p, RECENTER_ITERS)
+    if go is None or gp is None:
+        return None
+    O = np.vstack([go[0], gp[0][1:]]).astype(np.float32)
+    N = np.vstack([go[1], gp[1][1:]]).astype(np.float32)
+
+    # Orient every normal roof -> floor; reference crossings as signed distances.
+    L = len(O)
+    r_ref = np.zeros(L, np.float32)
+    f_ref = np.zeros(L, np.float32)
+    for i in range(L):
+        rp, fp = _straddle_hits(O[i], N[i], R, F)
+        r_ref[i], f_ref[i] = (rp - O[i]) @ N[i], (fp - O[i]) @ N[i]
+        if r_ref[i] > f_ref[i]:
+            N[i], r_ref[i], f_ref[i] = -N[i], -r_ref[i], -f_ref[i]
+
+    # Sample positions along each line.
+    K = int(np.ceil(((f_ref - r_ref).max() + _LINE_PAD_ROOF + _LINE_PAD_FLOOR) / _LINE_STEP)) + 1
+    s = (r_ref - _LINE_PAD_ROOF)[:, None] + _LINE_STEP * np.arange(K)[None, :]
+    xy = [O[:, 1:2] + s * N[:, 1:2], O[:, 0:1] + s * N[:, 0:1]]  # (row, col)
+    velar = map_coordinates(occ[VELUM_SUB], xy, order=1).max(1) > 0.05
+
+    return {
+        "O": O,
+        "N": N,
+        "s": s.astype(np.float32),
+        "r_ref": r_ref,
+        "f_ref": f_ref,
+        "rigid_occ": occ[ROOF_FRONT_SUB] + occ[PHARYNX_SUB],
+        "velar": velar,
+        "shifts": shifts,
+        "roof": R,
+        "floor": F,
+        "anchor": anchor,
+    }
+
+
+def _edge_pos(P, s, i, side):
+    """Sub-pixel position of the 0.5 level next to tissue sample `i` on each line.
+    side=-1: tissue starts at i (airway before it); side=+1: tissue ends at i."""
+    j = np.clip(i + side, 0, P.shape[-1] - 1)
+    sb = np.broadcast_to(s, P.shape)
+    p_in = np.take_along_axis(P, i[..., None], -1)[..., 0]
+    p_out = np.take_along_axis(P, j[..., None], -1)[..., 0]
+    s_in = np.take_along_axis(sb, i[..., None], -1)[..., 0]
+    s_out = np.take_along_axis(sb, j[..., None], -1)[..., 0]
+    frac = np.where(p_out < 0.5, (p_in - 0.5) / np.maximum(p_in - p_out, 1e-6), 0.0)
+    return s_in + np.clip(frac, 0.0, 1.0) * (s_out - s_in)
+
+
+def _fill_filter(x, k):
+    """Per gridline: interpolate NaN frames in time, then median-filter (k frames)."""
+    x = x.copy()
+    idx = np.arange(len(x))
+    for l in range(x.shape[1]):
+        ok = np.isfinite(x[:, l])
+        if ok.any():
+            x[:, l] = np.interp(idx, idx[ok], x[ok, l])
+    return median_filter(x, size=(k, 1), mode="nearest") if k > 1 else x
+
+
+def _lip_aperture(upper, lower, center):
+    """Lip aperture for one frame: the smallest gap between the upper-lip and
+    lower-lip masks within _LIP_RADIUS px of `center` (the lip gridline origin).
+    The closest pixel pair fixes the direction; the gap is then measured sub-pixel
+    between the 0.5 levels of the two blurred masks along it.
+    Returns the gap in px, or None when a lip is missing there."""
+    pts = []
+    for m in (upper, lower):
+        ys, xs = np.where(m)
+        xy = np.stack([xs, ys], 1).astype(np.float32)
+        pts.append(xy[((xy - center[None, :]) ** 2).sum(1) <= _LIP_RADIUS**2])
+    if not len(pts[0]) or not len(pts[1]):
+        return None
+    d, idx = cKDTree(pts[0]).query(pts[1])
+    j = int(d.argmin())
+    pu, pl, dist = pts[0][idx[j]], pts[1][j], float(d[j])
+    if dist < 1.5:  # masks overlap or touch (adjacent pixels)
+        return 0.0
+    u = (pl - pu) / dist
+    t = np.arange(-1.5, dist + 1.5 + 1e-6, _LINE_STEP)
+    yx = [pu[1] + t * u[1], pu[0] + t * u[0]]
+    U = map_coordinates(gaussian_filter(upper.astype(np.float32), _FIELD_SIGMA), yx, order=1)
+    Lw = map_coordinates(gaussian_filter(lower.astype(np.float32), _FIELD_SIGMA), yx, order=1)
+    iu = len(t) - 1 - int((U >= 0.5)[::-1].argmax())  # last upper-lip sample
+    il = int((Lw >= 0.5).argmax())  # first lower-lip sample
+    if not (U >= 0.5).any() or not (Lw >= 0.5).any() or il <= iu:
+        return 0.0
+    tu = _edge_pos(U[None], t[None], np.array([iu]), +1)[0]
+    tl = _edge_pos(Lw[None], t[None], np.array([il]), -1)[0]
+    return max(float(tl - tu), 0.0)
+
+
+def measure_static(regions, T, ref, velum_filled):
+    """Stage B: VTD for one clip on the speaker's grid.
+
+    The grid follows the head: each frame's rigid masks (palate + pharyngeal wall)
+    are cross-correlated with the speaker reference and that translation, low-passed
+    in time (ROOF_SIGMA), moves the gridline origins. Along each gridline
+    (roof -> floor):
+      `f` = first floor tissue (tongue or lower lip/jaw);
+      `r` = the palate/wall edge of THIS frame's mask, low-passed in time per line
+            (slow head lift/tilt passes, frame-to-frame mask flicker does not), or
+            this frame's velum where it hangs below that.
+    VTD = max(f - r, 0). Line 0 is the exception: its VALUE is the lip aperture, the
+    smallest gap between the two lip masks near the lip gridline (`_lip_aperture`),
+    so it reaches 0 at closure wherever the lips meet; its POINTS stay on the fixed
+    lip gridline, centred on the line origin and `vtd` apart, like every other anchor. With no floor tissue within _LINE_PAD_FLOOR px of the
+    reference floor (e.g. the tongue tip has left a front line), `f` saturates at
+    that limit. `valid` is False there and on velar lines of frames whose velum was
+    repaired (`velum_filled`).
+    Returns (vtd (T,L), roof_pts (T,L,2), floor_pts (T,L,2), valid (T,L), head (T,2))."""
+    rigid = regions[ROOF_FRONT_SUB] | regions[PHARYNX_SUB]
+    head = np.array(
+        [_clip_shift(m.astype(np.float32), ref["rigid_occ"]) for m in rigid], np.float32
+    )
+    head = stabilize(head, 5, ROOF_SIGMA).astype(np.float32)  # (T,2): frame -> reference
+    O = ref["O"][None] - head[:, None, :]  # (T,L,2) grid in each frame's coords
+    N, s = ref["N"], ref["s"]
+    L, K = s.shape
+    shape = (T, L, K)
+    coords = [
+        np.broadcast_to(np.arange(T, dtype=np.float32)[:, None, None], shape),
+        O[:, :, 1:2] + (s * N[:, 1:2])[None],
+        O[:, :, 0:1] + (s * N[:, 0:1])[None],
+    ]
+
+    def _profile(mask):
+        fld = gaussian_filter(mask.astype(np.float32), sigma=(0, _FIELD_SIGMA, _FIELD_SIGMA))
+        return map_coordinates(fld, coords, order=1)
+
+    def _last(P, limit):  # last tissue sample at s <= limit on each line; NaN if none
+        m = (P >= 0.5) & (s[None] <= limit[..., None])
+        e = _edge_pos(P, s, K - 1 - m[..., ::-1].argmax(-1), +1)
+        return np.where(m.any(-1), e, np.nan)
+
+    floorP = _profile(regions[TONGUE_SUB] | regions[LOWER_LIP_SUB])
+
+    # Floor: first floor tissue inside the line's search window.
+    s0 = ref["r_ref"] - 3.0
+    s1 = ref["f_ref"] + _LINE_PAD_FLOOR
+    fm = (floorP >= 0.5) & ((s >= s0[:, None]) & (s <= s1[:, None]))[None]
+    has_f = fm.any(-1)
+    f_lim = np.where(has_f, _edge_pos(floorP, s, fm.argmax(-1), -1), s1[None, :])
+
+    # Rigid roof: this frame's palate/wall edge near the reference, low-passed in time.
+    r_rig = _last(_profile(rigid), np.broadcast_to(ref["r_ref"] + 3.0, (T, L)))
+    r_slow = stabilize(r_rig, 5, ROOF_SIGMA)
+    # Velum underside where it is on the line; on a velar line without it (the tip
+    # slid off, or the gap between velum and wall) hold the reference roof instead
+    # of receding into the velopharyngeal port.
+    r_vel = _last(_profile(regions[VELUM_SUB]), f_lim)
+    r_vel = np.where(ref["velar"][None, :] & np.isnan(r_vel), ref["r_ref"][None, :], r_vel)
+    r = np.fmax(r_slow, r_vel)
+    r = np.where(np.isnan(r), ref["r_ref"][None, :], r)
+
+    valid = has_f & ~(velum_filled[:, None] & ref["velar"][None, :])
+    f = _fill_filter(f_lim, VTD_MEDIAN)
+    r = np.minimum(_fill_filter(r, VTD_MEDIAN), f)
+    if LINE_SIGMA > 0:
+        # Light smoothing of both boundaries along the tract. It fades out as the
+        # airway closes (raw gap < 1 px), so a constriction on one line is not
+        # averaged open by its neighbours.
+        gap = f - r
+        fs = gaussian_filter1d(f[:, 1:], LINE_SIGMA, axis=1, mode="nearest")
+        rs = gaussian_filter1d(r[:, 1:], LINE_SIGMA, axis=1, mode="nearest")
+        w = np.clip(gap[:, 1:], 0.0, 1.0)
+        r[:, 1:] = rs
+        f[:, 1:] = rs + w * np.maximum(fs - rs, 0.0) + (1.0 - w) * gap[:, 1:]
+
+    vtd = (f - r).astype(np.float32)
+    roof_pts = (O + r[..., None] * N[None]).astype(np.float32)
+    floor_pts = (O + f[..., None] * N[None]).astype(np.float32)
+
+    # Line 0: lip aperture (closest distance between the lip masks), drawn on the
+    # fixed lip gridline.
+    lip = np.full((T, 1), np.nan, np.float32)
+    for t in range(T):
+        gap = _lip_aperture(regions[ROOF_FRONT_SUB][t], regions[LOWER_LIP_SUB][t], O[t, 0])
+        if gap is not None:
+            lip[t] = gap
+    valid[:, 0] = np.isfinite(lip[:, 0])
+    vtd[:, 0] = _fill_filter(lip, VTD_MEDIAN)[:, 0]  # also fills missing-lip frames
+    half = 0.5 * vtd[:, 0, None] * N[0][None, :]
+    roof_pts[:, 0], floor_pts[:, 0] = O[:, 0] - half, O[:, 0] + half
+    return vtd, roof_pts, floor_pts, valid, head
+
+
 # ── NPZ / frame helpers ──────────────────────────────────────────────────────
 
 
@@ -1917,9 +2229,10 @@ def save_static_diagnostic(
 
 
 def write_diagnostic_video(
-    out_path, regions, T, video_path, n_gridlines, jaw_ref, scale=6
+    out_path, regions, T, video_path, n_gridlines, jaw_ref, scale=6, static=None
 ):
-    """Per-frame MRI overlay video (mask space, upscaled by `scale`)."""
+    """Per-frame MRI overlay video (mask space, upscaled by `scale`). `static` =
+    (roof_pts, floor_pts) draws precomputed grid_method=static points."""
     mh, mw = regions_first_hw(regions)
     fw, fh = mw * scale, mh * scale
     cap = (
@@ -1939,12 +2252,13 @@ def write_diagnostic_video(
         str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (fw, fh)
     )
     # Same anchors/grid as the output (e.g. the fixed per-clip grid).
-    walls, f_vel, tb = _utterance_anchors(regions, T, jaw_ref)
-    fixed_grid = (
-        build_fixed_grid(walls, f_vel, tb, n_gridlines, EVEN_TOTAL, RECENTER_ITERS)
-        if GRID_METHOD == "fixed"
-        else None
-    )
+    if static is None:
+        walls, f_vel, tb = _utterance_anchors(regions, T, jaw_ref)
+        fixed_grid = (
+            build_fixed_grid(walls, f_vel, tb, n_gridlines, EVEN_TOTAL, RECENTER_ITERS)
+            if GRID_METHOD == "fixed"
+            else None
+        )
     for t in range(T):
         mri = _mri_frame(cap, t, (mh, mw)) if cap is not None else None
         if mri is not None:
@@ -1955,6 +2269,13 @@ def write_diagnostic_video(
             )
         else:
             canvas = np.full((fh, fw, 3), 20, np.uint8)
+        if static is not None:
+            _draw_overlay_bgr(
+                canvas, regions, t, static[0][t], static[1][t], static[0][t], static[1][t],
+                scale, anchor_indices(n_gridlines, EVEN_TOTAL),
+            )
+            writer.write(canvas)
+            continue
         roof, floor, vel_c, cont = walls[t]
         _, r, f, a_idx = _grid_with_anchors(
             roof, floor, vel_c, f_vel[t], tb[t], n_gridlines, fixed_grid, cont
@@ -2042,6 +2363,19 @@ def process_speaker(spk, n_gridlines, n_videos, n_bins):
             indent=2,
         )
 
+    static_ref = None
+    if GRID_METHOD == "static":
+        static_ref = build_speaker_reference(mask_files, n_gridlines, EVEN_TOTAL)
+        if static_ref is None:
+            print(f"  Could not build the static reference grid for {label}")
+            return
+        np.savez(
+            out_dir / "grid.npz",
+            **{k: static_ref[k] for k in ("O", "N", "r_ref", "f_ref", "roof", "floor", "anchor", "velar")},
+            clips=np.array(list(static_ref["shifts"])),
+            shifts=np.array(list(static_ref["shifts"].values()), np.float32),
+        )
+
     # Velum dropout repair: speaker reference, then per-clip fill at load time.
     ref_area, ref_mask, n_bad = _velum_reference(mask_files)
     if N_UTTS:  # test run: only the clips with the most velum-dropout frames
@@ -2068,6 +2402,21 @@ def process_speaker(spk, n_gridlines, n_videos, n_bins):
         n_frames += T
         n_filled += int(filled.sum())
         n_ref_clips += int(filled.all())
+        if static_ref is not None:
+            if basename not in static_ref["shifts"]:
+                continue
+            vtd, roof_pts, floor_pts, valid, head = measure_static(
+                regions, T, static_ref, filled
+            )
+            np.save(out_dir / "pts" / f"{basename}.npy", vtd)
+            np.savez(
+                out_dir / "lines" / f"{basename}.npz",
+                roof=roof_pts, floor=floor_pts, valid=valid, velum_filled=filled, head=head,
+            )
+            vpath = video_dir / f"{basename}.avi"
+            per_video[basename] = (mp, vpath if vpath.exists() else None, T)
+            all_vtd.append(vtd)
+            continue
         jaw_ref = (
             _find_jaw_anchor(regions[TONGUE_SUB], regions[LOWER_LIP_SUB])
             if regions[TONGUE_SUB] is not None and regions[LOWER_LIP_SUB] is not None
@@ -2156,6 +2505,29 @@ def process_speaker(spk, n_gridlines, n_videos, n_bins):
     rng_r = random.Random(sum(ord(c) for c in label))
     names = list(per_video.keys())
     dbase = rng_r.choice(names)
+    if static_ref is not None:
+
+        def _static_draw(basename):
+            ln = np.load(out_dir / "lines" / f"{basename}.npz")
+            return ln["roof"], ln["floor"]
+
+        mp, vpath, T = per_video[dbase]
+        regions, _, _ = load_regions(mp)
+        rp, fp = _static_draw(dbase)
+        save_static_diagnostic(
+            out_dir / "diagnostic" / f"{label}_frame.pdf",
+            regions, T // 2, vpath, rp[T // 2], fp[T // 2], rp[T // 2], fp[T // 2], a_idx,
+        )
+        for basename in tqdm(
+            rng_r.sample(names, min(n_videos, len(names))), desc=f"  {label} diag videos"
+        ):
+            mp, vpath, T = per_video[basename]
+            regions, _, _ = load_regions(mp)
+            write_diagnostic_video(
+                out_dir / "diagnostic" / f"{basename}_vtd.mp4",
+                regions, T, vpath, n_gridlines, None, static=_static_draw(basename),
+            )
+        return
     mp, vpath, T = per_video[dbase]
     regions, _, _ = load_regions(mp)
     jaw_ref = (
@@ -2266,9 +2638,10 @@ def main():
     )
     p.add_argument(
         "--grid-method",
-        choices=["arc", "midline", "fixed"],
+        choices=["static", "arc", "midline", "fixed"],
         default=GRID_METHOD,
-        help="arc = legacy index-to-index; midline = per-frame perpendicular; "
+        help="static = one fixed grid per speaker, 1-D measurement along each gridline; "
+        "arc = legacy index-to-index; midline = per-frame perpendicular; "
         "fixed = one grid per video from median walls (original-VTD style).",
     )
     p.add_argument(
@@ -2337,6 +2710,8 @@ def main():
     FIXED_WINDOW = args.fixed_window
     OUT_NAME = args.out_name
     N_UTTS = args.n_utts
+    if GRID_METHOD == "static":
+        UPSCALE = 1  # static works on the raw masks; sub-pixel comes from the 1-D sampling
 
     if single:
         print(f"\n[{DATA_DIR.name}] (single speaker)")

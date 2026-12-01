@@ -1,5 +1,71 @@
 # Vocal Tract Distance (VTD) from SAM2 masks — `src/extract_vtd.py`
 
+> **Current method: `--grid-method static`** (default when the config does not set
+> `grid_method`). The sections below the next heading describe the older per-frame
+> wall-tracing methods (`arc`, `midline`, `fixed`), which are still available.
+
+## Static per-speaker grid (`grid_method = "static"`)
+
+The grid is built once per speaker. Per frame it only translates with the slowly
+tracked head; otherwise only the boundary positions *along* each line change.
+
+**Stage A, once per speaker (`build_speaker_reference`)**
+
+1. Each clip is aligned to the speaker by one translation, estimated by
+   cross-correlating the time-averaged rigid masks (`upper lip - palate` +
+   `pharyngeal wall`).
+2. Every region is averaged over all aligned frames into an occupancy map (fraction
+   of frames a pixel is tissue). Its 0.5 level is the temporal median of the mask.
+3. The reference roof and floor are traced on those median masks (`_roof_airway`,
+   `_floor_airway`), starting at the lip aperture.
+4. The posterior end is a fixed point on the time-averaged pharyngeal wall, level
+   with the bottom of the tongue's back edge that is present in `term_pct`% of
+   frames (default 90). It no longer depends on a per-frame mask extent.
+5. The tract is split at the median velum centroid; `n` interior gridlines per cavity
+   are placed evenly along each cavity midline, perpendicular to it
+   (`_cavity_gridlines`). Saved as `grid.npz` (origins `O`, normals `N`, reference
+   crossings, per-clip shifts).
+
+**Stage B, per frame (`measure_static`)**
+
+Head position: each frame's rigid masks (palate + pharyngeal wall) are
+cross-correlated with the speaker reference; that translation, low-passed in time
+(`roof_sigma`, default 5 frames), moves the gridline origins. It is saved as `head
+(T, 2)` in `lines/{basename}.npz`.
+
+Each mask is blurred by 0.7 px and sampled every 0.2 px along each gridline, so
+boundaries are sub-pixel. Going from roof to floor on a line:
+
+- floor `f` = first tongue / lower-lip-jaw tissue;
+- roof `r` = the palate / pharyngeal-wall edge of this frame's own mask on that
+  line, low-passed in time per line (5-frame median, then Gaussian `roof_sigma`). Slow
+  head lift or tilt passes through; frame-to-frame SAM2 flicker does not. The velum is
+  taken per frame (after the existing dropout repair) and is used where it hangs below
+  that edge.
+- Line 0 is the lip aperture, not a gridline measurement: the smallest gap between
+  the upper-lip and lower-lip masks within 8 px of the lip gridline origin
+  (`_lip_aperture`), measured sub-pixel along the closest pair. It reaches 0 at
+  closure wherever the lips meet. Its two points are NOT the closest pair (which
+  jumps along the lip surface): they sit on the fixed lip gridline, centred on its
+  origin and `VTD` apart, so the lip anchor is as fixed as the other anchors.
+- On a velar line with no velum on it in that frame, the roof stays at the reference
+  roof instead of receding into the velopharyngeal port.
+- If no floor tissue is found within 6 px beyond the reference floor (e.g. the tongue
+  tip has left a front line), `f` saturates there and the frame is flagged.
+- `r(t)` and `f(t)` on each line get a `vtd_median`-frame temporal median (default 3).
+- Roof and floor are then lightly smoothed along the tract (Gaussian over
+  neighbouring gridlines, `line_sigma`, default 0.6 lines; 0 = off). The smoothing
+  fades out where the raw gap is under 1 px, so a constriction on one line is not
+  averaged open by its neighbours. The lip line is excluded.
+
+`VTD = f - r` (0 = contact). `lines/{basename}.npz` also holds `valid (T, L)`: False
+where the floor saturated, or on velar lines of frames whose velum was repaired.
+
+Tests: `tests/test_static_grid.py` (synthetic tract with palate flicker, a shifted
+clip and a slow head lift).
+
+## Older methods
+
 Measures the airway width across the whole vocal tract by tracing **two walls**
 from the SAM2 tissue masks and measuring the distance between them along `L`
 grid lines. Deliberately simple: **no lingual origin, no semipolar / Proctor
