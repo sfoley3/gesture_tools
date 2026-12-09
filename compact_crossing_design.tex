@@ -1,0 +1,37 @@
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\renewcommand{\arraystretch}{0.92}
+
+\begin{tabularx}{\columnwidth}{@{}lX@{}}
+\toprule
+Design & Train $\rightarrow$ test \\
+\midrule
+Within speaker
+  & LSS $\rightarrow$ LSS \\
+Within-corpus LOSO
+  & DSE$_\mathrm{C}$ $\rightarrow$ DSE$_\mathrm{C}$;
+    DSE$_\mathrm{A}$ $\rightarrow$ DSE$_\mathrm{A}$;
+    Long$_\mathrm{A}$ $\rightarrow$ Long$_\mathrm{A}$ \\
+Pooled-DSE LOSO
+  & DSE$_{\mathrm{C+A}}$ $\rightarrow$
+    DSE$_\mathrm{C}$ / DSE$_\mathrm{A}$ \\
+Adult augmentation
+  & DSE$_\mathrm{C}$ + Long$_\mathrm{A}$
+    $\rightarrow$ DSE$_\mathrm{C}$ \\
+Both-adult augmentation
+  & DSE$_\mathrm{C}$ + DSE$_\mathrm{A}$ + Long$_\mathrm{A}$
+    $\rightarrow$ DSE$_\mathrm{C}$ \\
+Cross-corpus transfer
+  & DSE$_\mathrm{A}$ $\leftrightarrow$ Long$_\mathrm{A}$ \\
+Pooled-adult LOSO
+  & Both$_\mathrm{A}$ $\rightarrow$
+    DSE$_\mathrm{A}$ / Long$_\mathrm{A}$ \\
+\bottomrule
+\end{tabularx}
+\caption{Model evaluation crossing (58 fits). DSE$_\mathrm{C}$: DSE children;
+DSE$_\mathrm{A}$: DSE adults; Long$_\mathrm{A}$: Longitudinal adults;
+Both$_\mathrm{A}$: pooled DSE and Longitudinal adults.}
+\label{tab:crossing}
+\end{table}
